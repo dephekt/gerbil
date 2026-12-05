@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/mlkem"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -67,9 +68,10 @@ type Peer struct {
 	// BandwidthLimit optionally overrides the global --bandwidth-limit for this peer (e.g. "50mbit",
 	// "1gbit"). Only used when traffic shaping is enabled; empty means use the global default.
 	BandwidthLimit string `json:"bandwidthLimit,omitempty"`
-	// PresharedKey is the base64 WireGuard preshared key for this peer. Absent leaves the
-	// peer's current key unchanged; an empty string clears it.
-	PresharedKey *string `json:"presharedKey,omitempty"`
+	// KemCiphertext is a base64 ML-KEM-768 ciphertext encapsulated by the peer against this
+	// Gerbil's KEM key; the shared key becomes the peer's WireGuard preshared key. Absent
+	// leaves the peer's current key unchanged; an empty string clears it.
+	KemCiphertext *string `json:"kemCiphertext,omitempty"`
 }
 
 type PeerBandwidth struct {
@@ -638,6 +640,11 @@ func main() {
 			wgconfig.PrivateKey = key.String()
 		}
 	} else {
+		pskKEM, err = mlkem.GenerateKey768()
+		if err != nil {
+			logger.Fatal("Failed to generate ML-KEM key: %v", err)
+		}
+
 		// loop until we get the config
 		for wgconfig.PrivateKey == "" {
 			logger.Info("Fetching remote config from %s", remoteConfigURL+"/gerbil/get-config")
@@ -780,18 +787,18 @@ func main() {
 	}
 }
 
-// remoteConfigRequestBody tells Pangolin which features this Gerbil supports, so it only
-// sends preshared keys to exit nodes that will apply them.
-func remoteConfigRequestBody(publicKey, reachableAt string) ([]byte, error) {
+// remoteConfigRequestBody includes this run's KEM public key, which Pangolin relays to
+// Newts so they can encapsulate preshared keys that only this Gerbil can recover.
+func remoteConfigRequestBody(publicKey, reachableAt, kemPublicKey string) ([]byte, error) {
 	return json.Marshal(struct {
-		PublicKey            string `json:"publicKey"`
-		ReachableAt          string `json:"reachableAt,omitempty"`
-		SupportsPresharedKey bool   `json:"supportsPresharedKey"`
-	}{publicKey, reachableAt, true})
+		PublicKey    string `json:"publicKey"`
+		ReachableAt  string `json:"reachableAt,omitempty"`
+		KemPublicKey string `json:"kemPublicKey,omitempty"`
+	}{publicKey, reachableAt, kemPublicKey})
 }
 
 func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig, error) {
-	body, err := remoteConfigRequestBody(key.PublicKey().String(), reachableAt)
+	body, err := remoteConfigRequestBody(key.PublicKey().String(), reachableAt, kemPublicKey())
 	if err != nil {
 		return WgConfig{}, err
 	}
@@ -1017,24 +1024,8 @@ func ensureWireguardPeers(peers []Peer) error {
 	return errors.Join(peerErrs...)
 }
 
-// parsePresharedKey maps the optional presharedKey field to wgctrl's semantics: nil leaves
-// the device's key as it is, and an all-zero key clears it.
-func parsePresharedKey(encoded *string) (*wgtypes.Key, error) {
-	if encoded == nil {
-		return nil, nil
-	}
-	if *encoded == "" {
-		return &wgtypes.Key{}, nil
-	}
-	key, err := wgtypes.ParseKey(*encoded)
-	if err != nil {
-		return nil, fmt.Errorf("invalid presharedKey: %v", err)
-	}
-	return &key, nil
-}
-
 func updatePeerPresharedKeyInternal(peer Peer) error {
-	presharedKey, err := parsePresharedKey(peer.PresharedKey)
+	presharedKey, err := presharedKeyFromCiphertext(pskKEM, peer.KemCiphertext)
 	if err != nil || presharedKey == nil {
 		return err
 	}
@@ -1321,7 +1312,7 @@ func handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, err := parsePresharedKey(peer.PresharedKey); err != nil {
+	if _, err := presharedKeyFromCiphertext(pskKEM, peer.KemCiphertext); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		metrics.RecordPeerOperation("add", "error")
 		return
@@ -1376,7 +1367,7 @@ func addPeerInternal(peer Peer) error {
 		logger.Debug("Extracted IP %s from AllowedIP %s", extractedIP, ipStr)
 	}
 
-	presharedKey, err := parsePresharedKey(peer.PresharedKey)
+	presharedKey, err := presharedKeyFromCiphertext(pskKEM, peer.KemCiphertext)
 	if err != nil {
 		return err
 	}
