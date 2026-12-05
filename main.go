@@ -67,6 +67,9 @@ type Peer struct {
 	// BandwidthLimit optionally overrides the global --bandwidth-limit for this peer (e.g. "50mbit",
 	// "1gbit"). Only used when traffic shaping is enabled; empty means use the global default.
 	BandwidthLimit string `json:"bandwidthLimit,omitempty"`
+	// PresharedKey is the base64 WireGuard preshared key for this peer. Absent leaves the
+	// peer's current key unchanged; an empty string clears it.
+	PresharedKey *string `json:"presharedKey,omitempty"`
 }
 
 type PeerBandwidth struct {
@@ -992,10 +995,46 @@ func ensureWireguardPeers(peers []Peer) error {
 			if err := addPeerInternal(configPeer); err != nil {
 				return fmt.Errorf("failed to add peer: %v", err)
 			}
+		} else if err := updatePeerPresharedKeyInternal(configPeer); err != nil {
+			return fmt.Errorf("failed to update peer preshared key: %v", err)
 		}
 	}
 
 	return nil
+}
+
+// parsePresharedKey maps the optional presharedKey field to wgctrl's semantics: nil leaves
+// the device's key as it is, and an all-zero key clears it.
+func parsePresharedKey(encoded *string) (*wgtypes.Key, error) {
+	if encoded == nil {
+		return nil, nil
+	}
+	if *encoded == "" {
+		return &wgtypes.Key{}, nil
+	}
+	key, err := wgtypes.ParseKey(*encoded)
+	if err != nil {
+		return nil, fmt.Errorf("invalid presharedKey: %v", err)
+	}
+	return &key, nil
+}
+
+func updatePeerPresharedKeyInternal(peer Peer) error {
+	presharedKey, err := parsePresharedKey(peer.PresharedKey)
+	if err != nil || presharedKey == nil {
+		return err
+	}
+	pubKey, err := wgtypes.ParseKey(peer.PublicKey)
+	if err != nil {
+		return fmt.Errorf("failed to parse public key: %v", err)
+	}
+	return wgClient.ConfigureDevice(interfaceName, wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{{
+			PublicKey:    pubKey,
+			UpdateOnly:   true,
+			PresharedKey: presharedKey,
+		}},
+	})
 }
 
 func ensureMSSClamping() error {
@@ -1268,6 +1307,12 @@ func handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := parsePresharedKey(peer.PresharedKey); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		metrics.RecordPeerOperation("add", "error")
+		return
+	}
+
 	err := addPeer(peer)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1317,9 +1362,15 @@ func addPeerInternal(peer Peer) error {
 		logger.Debug("Extracted IP %s from AllowedIP %s", extractedIP, ipStr)
 	}
 
+	presharedKey, err := parsePresharedKey(peer.PresharedKey)
+	if err != nil {
+		return err
+	}
+
 	peerConfig := wgtypes.PeerConfig{
-		PublicKey:  pubKey,
-		AllowedIPs: allowedIPs,
+		PublicKey:    pubKey,
+		AllowedIPs:   allowedIPs,
+		PresharedKey: presharedKey,
 	}
 
 	config := wgtypes.Config{
