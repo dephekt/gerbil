@@ -59,3 +59,25 @@ func TestPeerPresharedKeyJSON(t *testing.T) {
 		t.Errorf("empty field decoded to %v, want pointer to empty string", empty.PresharedKey)
 	}
 }
+
+func TestRemoteConfigRequestBody(t *testing.T) {
+	tests := []struct {
+		name        string
+		reachableAt string
+		want        string
+	}{
+		{name: "without reachableAt", want: `{"publicKey":"pub","supportsPresharedKey":true}`},
+		{name: "with reachableAt", reachableAt: "http://gerbil:3004", want: `{"publicKey":"pub","reachableAt":"http://gerbil:3004","supportsPresharedKey":true}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := remoteConfigRequestBody("pub", tt.reachableAt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tt.want {
+				t.Errorf("got %s, want %s", got, tt.want)
+			}
+		})
+	}
+}

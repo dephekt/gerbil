@@ -670,7 +670,9 @@ func main() {
 	}
 
 	// Ensure the WireGuard peers exist
-	ensureWireguardPeers(wgconfig.Peers)
+	if err := ensureWireguardPeers(wgconfig.Peers); err != nil {
+		logger.Error("Failed to ensure WireGuard peers: %v", err)
+	}
 
 	// Child error group derived from base context
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -778,14 +780,22 @@ func main() {
 	}
 }
 
+// remoteConfigRequestBody tells Pangolin which features this Gerbil supports, so it only
+// sends preshared keys to exit nodes that will apply them.
+func remoteConfigRequestBody(publicKey, reachableAt string) ([]byte, error) {
+	return json.Marshal(struct {
+		PublicKey            string `json:"publicKey"`
+		ReachableAt          string `json:"reachableAt,omitempty"`
+		SupportsPresharedKey bool   `json:"supportsPresharedKey"`
+	}{publicKey, reachableAt, true})
+}
+
 func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig, error) {
-	var body *bytes.Buffer
-	if reachableAt == "" {
-		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q}`, key.PublicKey().String())))
-	} else {
-		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q, "reachableAt": %q}`, key.PublicKey().String(), reachableAt)))
+	body, err := remoteConfigRequestBody(key.PublicKey().String(), reachableAt)
+	if err != nil {
+		return WgConfig{}, err
 	}
-	resp, err := http.Post(url, "application/json", body)
+	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		// print the error
 		logger.Error("Error fetching remote config %s: %v", url, err)
@@ -982,6 +992,7 @@ func ensureWireguardPeers(peers []Peer) error {
 	}
 
 	// add any peers that are in the config but not in the current peers
+	var peerErrs []error
 	for _, configPeer := range peers {
 		found := false
 		for _, peer := range currentPeers {
@@ -990,17 +1001,20 @@ func ensureWireguardPeers(peers []Peer) error {
 				break
 			}
 		}
+		// One bad peer must not keep the rest out of the tunnel, so report and carry on.
 		if !found {
 			// Note: We need to call the internal addition logic without re-acquiring the lock
 			if err := addPeerInternal(configPeer); err != nil {
-				return fmt.Errorf("failed to add peer: %v", err)
+				logger.Error("Failed to add peer %s: %v", configPeer.PublicKey, err)
+				peerErrs = append(peerErrs, fmt.Errorf("add peer %s: %w", configPeer.PublicKey, err))
 			}
 		} else if err := updatePeerPresharedKeyInternal(configPeer); err != nil {
-			return fmt.Errorf("failed to update peer preshared key: %v", err)
+			logger.Error("Failed to update preshared key for peer %s: %v", configPeer.PublicKey, err)
+			peerErrs = append(peerErrs, fmt.Errorf("update peer %s: %w", configPeer.PublicKey, err))
 		}
 	}
 
-	return nil
+	return errors.Join(peerErrs...)
 }
 
 // parsePresharedKey maps the optional presharedKey field to wgctrl's semantics: nil leaves
