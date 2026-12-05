@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/mlkem"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
@@ -67,6 +68,10 @@ type Peer struct {
 	// BandwidthLimit optionally overrides the global --bandwidth-limit for this peer (e.g. "50mbit",
 	// "1gbit"). Only used when traffic shaping is enabled; empty means use the global default.
 	BandwidthLimit string `json:"bandwidthLimit,omitempty"`
+	// KemCiphertext is a base64 ML-KEM-768 ciphertext encapsulated by the peer against this
+	// Gerbil's KEM key; the shared key becomes the peer's WireGuard preshared key. Absent
+	// leaves the peer's current key unchanged; an empty string clears it.
+	KemCiphertext *string `json:"kemCiphertext,omitempty"`
 }
 
 type PeerBandwidth struct {
@@ -635,6 +640,11 @@ func main() {
 			wgconfig.PrivateKey = key.String()
 		}
 	} else {
+		pskKEM, err = mlkem.GenerateKey768()
+		if err != nil {
+			logger.Fatal("Failed to generate ML-KEM key: %v", err)
+		}
+
 		// loop until we get the config
 		for wgconfig.PrivateKey == "" {
 			logger.Info("Fetching remote config from %s", remoteConfigURL+"/gerbil/get-config")
@@ -667,7 +677,9 @@ func main() {
 	}
 
 	// Ensure the WireGuard peers exist
-	ensureWireguardPeers(wgconfig.Peers)
+	if err := ensureWireguardPeers(wgconfig.Peers); err != nil {
+		logger.Error("Failed to ensure WireGuard peers: %v", err)
+	}
 
 	// Child error group derived from base context
 	group, groupCtx := errgroup.WithContext(ctx)
@@ -775,14 +787,22 @@ func main() {
 	}
 }
 
+// remoteConfigRequestBody includes this run's KEM public key, which Pangolin relays to
+// Newts so they can encapsulate preshared keys that only this Gerbil can recover.
+func remoteConfigRequestBody(publicKey, reachableAt, kemPublicKey string) ([]byte, error) {
+	return json.Marshal(struct {
+		PublicKey    string `json:"publicKey"`
+		ReachableAt  string `json:"reachableAt,omitempty"`
+		KemPublicKey string `json:"kemPublicKey,omitempty"`
+	}{publicKey, reachableAt, kemPublicKey})
+}
+
 func loadRemoteConfig(url string, key wgtypes.Key, reachableAt string) (WgConfig, error) {
-	var body *bytes.Buffer
-	if reachableAt == "" {
-		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q}`, key.PublicKey().String())))
-	} else {
-		body = bytes.NewBuffer([]byte(fmt.Sprintf(`{"publicKey": %q, "reachableAt": %q}`, key.PublicKey().String(), reachableAt)))
+	body, err := remoteConfigRequestBody(key.PublicKey().String(), reachableAt, kemPublicKey())
+	if err != nil {
+		return WgConfig{}, err
 	}
-	resp, err := http.Post(url, "application/json", body)
+	resp, err := http.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		// print the error
 		logger.Error("Error fetching remote config %s: %v", url, err)
@@ -979,6 +999,7 @@ func ensureWireguardPeers(peers []Peer) error {
 	}
 
 	// add any peers that are in the config but not in the current peers
+	var peerErrs []error
 	for _, configPeer := range peers {
 		found := false
 		for _, peer := range currentPeers {
@@ -987,15 +1008,38 @@ func ensureWireguardPeers(peers []Peer) error {
 				break
 			}
 		}
+		// One bad peer must not keep the rest out of the tunnel, so report and carry on.
 		if !found {
 			// Note: We need to call the internal addition logic without re-acquiring the lock
 			if err := addPeerInternal(configPeer); err != nil {
-				return fmt.Errorf("failed to add peer: %v", err)
+				logger.Error("Failed to add peer %s: %v", configPeer.PublicKey, err)
+				peerErrs = append(peerErrs, fmt.Errorf("add peer %s: %w", configPeer.PublicKey, err))
 			}
+		} else if err := updatePeerPresharedKeyInternal(configPeer); err != nil {
+			logger.Error("Failed to update preshared key for peer %s: %v", configPeer.PublicKey, err)
+			peerErrs = append(peerErrs, fmt.Errorf("update peer %s: %w", configPeer.PublicKey, err))
 		}
 	}
 
-	return nil
+	return errors.Join(peerErrs...)
+}
+
+func updatePeerPresharedKeyInternal(peer Peer) error {
+	presharedKey, err := presharedKeyFromCiphertext(pskKEM, peer.KemCiphertext)
+	if err != nil || presharedKey == nil {
+		return err
+	}
+	pubKey, err := wgtypes.ParseKey(peer.PublicKey)
+	if err != nil {
+		return fmt.Errorf("failed to parse public key: %v", err)
+	}
+	return wgClient.ConfigureDevice(interfaceName, wgtypes.Config{
+		Peers: []wgtypes.PeerConfig{{
+			PublicKey:    pubKey,
+			UpdateOnly:   true,
+			PresharedKey: presharedKey,
+		}},
+	})
 }
 
 func ensureMSSClamping() error {
@@ -1268,6 +1312,12 @@ func handleAddPeer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if _, err := presharedKeyFromCiphertext(pskKEM, peer.KemCiphertext); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		metrics.RecordPeerOperation("add", "error")
+		return
+	}
+
 	err := addPeer(peer)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1317,9 +1367,15 @@ func addPeerInternal(peer Peer) error {
 		logger.Debug("Extracted IP %s from AllowedIP %s", extractedIP, ipStr)
 	}
 
+	presharedKey, err := presharedKeyFromCiphertext(pskKEM, peer.KemCiphertext)
+	if err != nil {
+		return err
+	}
+
 	peerConfig := wgtypes.PeerConfig{
-		PublicKey:  pubKey,
-		AllowedIPs: allowedIPs,
+		PublicKey:    pubKey,
+		AllowedIPs:   allowedIPs,
+		PresharedKey: presharedKey,
 	}
 
 	config := wgtypes.Config{
